@@ -309,18 +309,43 @@ end
     ProjectedGaussianSchurCache(state; order=1:state.N)
 
 Direct-sampling cache for a Gutzwiller-projected Slater state.
-The parent Slater correlation matrix is conditioned one spin-orbital at a time
-and shrunk after every physical spin decision. If `state.Nup` is fixed,
-branches that cannot reach that sector are assigned zero proposal weight.
+The parent Slater determinant is stored by its orthonormal occupied orbitals
+(rows: the two modes of each remaining site in sampling order, columns: the
+remaining particles) and conditioned on every physical spin decision by
+orthogonal column rotations, see [`condition_projected_gaussian!`](@ref).
+The orbitals therefore stay orthonormal to working precision, so the implied
+correlation matrix `C = UU'` remains a projector and the conditional
+probabilities stay valid even after very unlikely spin choices. (The name is
+historical: earlier versions conditioned `C` directly by Schur complements,
+which amplified roundoff by the inverse conditional probability.)
+If `state.Nup` is fixed, branches that cannot reach that sector are assigned
+zero proposal weight.
 """
 mutable struct ProjectedGaussianSchurCache
-    correlation_matrix::Matrix{ComplexF64}
+    # Only the trailing block orbitals[2m+1:end, m+1:end] is active, where m is
+    # the number of measured sites; see `_active_orbitals`.
+    orbitals::Matrix{ComplexF64}
     remaining_sites::Vector{Int}
     target_Nup::Union{Nothing,Int}
     measured_up::Int
 end
 
 const _PROJECTED_SCHUR_PROBABILITY_TOLERANCE = 10sqrt(eps(Float64))
+
+_orthonormal_occupied_orbitals(state::ParameterizedGutzwillerProjectedState) =
+    state.occupied_orbitals # eigenvectors of the Hermitian auxiliary Hamiltonian
+_orthonormal_occupied_orbitals(state::AbstractGutzwillerProjectedState) =
+    Matrix(qr(state.occupied_orbitals).Q) # same occupied subspace, orthonormal basis
+
+_measured_sites(cache::ProjectedGaussianSchurCache) =
+    size(cache.orbitals, 2) - length(cache.remaining_sites)
+
+# Orthonormal occupied orbitals of the remaining modes; rows 1 and 2 are the
+# (↑, ↓) modes of the next site in sampling order.
+function _active_orbitals(cache::ProjectedGaussianSchurCache)
+    m = _measured_sites(cache)
+    return @view cache.orbitals[2m+1:end, m+1:end]
+end
 
 function ProjectedGaussianSchurCache(
     state::AbstractGutzwillerProjectedState;
@@ -339,7 +364,7 @@ function ProjectedGaussianSchurCache(
         modes[2position] = 2site
     end
     return ProjectedGaussianSchurCache(
-        Matrix{ComplexF64}(state.correlation_matrix[modes, modes]),
+        Matrix{ComplexF64}(_orthonormal_occupied_orbitals(state)[modes, :]),
         sites,
         state.Nup,
         0,
@@ -360,10 +385,12 @@ normalized proposal in `logpc`. The final target amplitude is unchanged.
 function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache; lookahead_depth=0)
     _validate_lookahead_depth(lookahead_depth)
     isempty(cache.remaining_sites) && throw(ArgumentError("all sites have already been measured"))
-    correlation = cache.correlation_matrix
-    up_density = real(correlation[1, 1])
-    down_density = real(correlation[2, 2])
-    coherence_squared = abs2(correlation[1, 2])
+    orbitals = _active_orbitals(cache)
+    up_row, down_row = @view(orbitals[1, :]), @view(orbitals[2, :])
+    # Entries of C = UU' for the two modes of the next site.
+    up_density = sum(abs2, up_row)
+    down_density = sum(abs2, down_row)
+    coherence_squared = abs2(dot(down_row, up_row))
     # Determinantal two-mode probabilities. Physical convention:
     # 0 => up => (n_up,n_down)=(1,0), and 1 => down => (0,1).
     probabilities = [
@@ -403,9 +430,10 @@ end
 function _projected_window_probabilities(cache, depth, one_site_probabilities)
     window = min(depth + 1, length(cache.remaining_sites))
     modes = 2window
-    # Gaussian occupation marginals only need this principal submatrix.
-    # Never copy/condition the full remaining correlation matrix for lookahead.
-    correlation = @view cache.correlation_matrix[1:modes, 1:modes]
+    # Gaussian occupation marginals only need this principal submatrix of
+    # C = UU'; it is built from the window's rows of the orbitals only.
+    window_orbitals = @view _active_orbitals(cache)[1:modes, :]
+    correlation = window_orbitals * adjoint(window_orbitals)
     measurement = Matrix{ComplexF64}(undef, modes, modes)
     probabilities = zeros(Float64, 2)
     sites_after = length(cache.remaining_sites) - window
@@ -439,9 +467,47 @@ function _projected_window_probabilities(cache, depth, one_site_probabilities)
 end
 
 """
+Overwrite `x` with the unit vector `w` of the Hermitian unitary reflector
+`P = I - 2ww'` that maps the original `x` to a multiple of `e₁`. Returns `false`
+(leaving `x` unspecified) if `x == 0`, in which case `P = I`.
+"""
+function _householder_vector!(x::AbstractVector{ComplexF64})
+    normx = norm(x)
+    iszero(normx) && return false
+    phase = iszero(x[1]) ? one(ComplexF64) : x[1] / abs(x[1])
+    x[1] += phase * normx # x - γe₁ with γ = -phase‖x‖, free of cancellation
+    rmul!(x, inv(norm(x)))
+    return true
+end
+
+# A ← AP = A - 2(Aw)w' for the reflector P of `_householder_vector!`.
+function _reflect_columns!(A::AbstractMatrix{ComplexF64}, w::AbstractVector{ComplexF64})
+    Aw = A * w
+    mul!(A, Aw, adjoint(w), -2, 1)
+    return A
+end
+
+"""
     condition_projected_gaussian!(cache, spin)
 
-Commit a physical-spin choice to a projected-state direct-sampling cache.
+Commit a physical-spin choice to a projected-state direct-sampling cache and
+return its parent-Slater conditional probability.
+
+The site's occupied mode `o` and empty mode `e` are conditioned on with the
+orthonormal occupied orbitals `U` (see [`ProjectedGaussianSchurCache`](@ref)):
+
+1. A reflection of the particles (columns) makes row `o` of `U` vanish except in
+   the first column. Annihilating mode `o` removes that particle; the other
+   columns are untouched by row `o` and stay orthonormal.
+2. Projecting mode `e` out deletes its row. The remaining orbitals have Gram
+   matrix `I - y'y` with `y` the rest of row `e`, i.e. they are orthonormal
+   except along `y`. A second reflection moves that direction into a single
+   column, which is re-orthogonalized against the others and normalized.
+
+Both steps only change the basis of the occupied subspace, so the conditioned
+Slater determinant is exact, while `U` stays orthonormal to working precision
+for arbitrarily small conditional probabilities. The cost is `O(n²)` per site
+for `n` remaining sites.
 """
 function condition_projected_gaussian!(
     cache::ProjectedGaussianSchurCache,
@@ -453,42 +519,33 @@ function condition_projected_gaussian!(
         "cannot condition on a zero-probability physical spin",
     ))
 
-    correlation = cache.correlation_matrix
-    size(correlation, 1) >= 2 || error(
-        "the projected Gaussian cache must contain two modes per remaining site",
-    )
-    if size(correlation, 1) == 2
-        cache.correlation_matrix = zeros(ComplexF64, 0, 0)
-    else
-        # Condition on the complete physical-site event in one block. For an
-        # occupied mode the measurement block contains C_aa; for an empty mode
-        # it contains C_aa - 1. Its Schur complement gives the correlation
-        # matrix of the remaining modes. This avoids the potentially tiny and
-        # ill-conditioned intermediate probability produced by two sequential
-        # one-mode updates.
-        measurement_block = Matrix(@view correlation[1:2, 1:2])
-        empty_mode = 2 - spin # spin 0 => down empty; spin 1 => up empty
-        measurement_block[empty_mode, empty_mode] -= 1
-        cross_column = Matrix(@view correlation[3:end, 1:2])
-        cross_row = Matrix(@view correlation[1:2, 3:end])
-        remaining = Matrix(@view correlation[3:end, 3:end])
-        conditioned = remaining - cross_column * (measurement_block \ cross_row)
-        conditioned = (conditioned + adjoint(conditioned)) / 2
-
-        # Remove harmless diagonal roundoff immediately so it cannot accumulate
-        # over the remaining physical sites. Larger violations still indicate a
-        # genuinely unstable update and are rejected.
-        tolerance = _PROJECTED_SCHUR_PROBABILITY_TOLERANCE
-        for mode in axes(conditioned, 1)
-            density = real(conditioned[mode, mode])
-            (-tolerance <= density <= 1 + tolerance) || throw(DomainError(
-                density,
-                "conditioning produced an invalid parent-Slater density",
-            ))
-            conditioned[mode, mode] = clamp(density, 0.0, 1.0)
+    orbitals = _active_orbitals(cache) # (2n) × n with orthonormal columns
+    if size(orbitals, 2) > 1
+        occupied_mode = spin + 1 # spin 0 => ↑ occupied (row 1), ↓ empty (row 2)
+        empty_mode = 2 - spin
+        # 1. Concentrate the occupied mode on the first particle, which is removed.
+        w = conj.(orbitals[occupied_mode, :])
+        _householder_vector!(w) && _reflect_columns!(orbitals, w)
+        # 2. Concentrate the non-orthonormal direction of the remaining orbitals,
+        #    set by the deleted empty-mode row, on their first column.
+        remaining = @view orbitals[3:end, 2:end]
+        w = conj.(orbitals[empty_mode, 2:end])
+        _householder_vector!(w) && _reflect_columns!(remaining, w)
+        # 3. Re-orthonormalize that column against the others (twice, for full
+        #    working accuracy). This keeps the occupied subspace unchanged.
+        column = @view remaining[:, 1]
+        others = @view remaining[:, 2:end]
+        for _ in 1:2
+            mul!(column, others, adjoint(others) * column, -1, 1)
         end
-        cache.correlation_matrix = conditioned
+        column_norm = norm(column)
+        column_norm > 0 || throw(DomainError(
+            column_norm,
+            "conditioning left a rank-deficient set of occupied orbitals",
+        ))
+        rmul!(column, inv(column_norm))
     end
+    # The active block shrinks by the two measured modes and the removed particle.
     cache.measured_up += spin == 0
     popfirst!(cache.remaining_sites)
     return probabilities[spin + 1]

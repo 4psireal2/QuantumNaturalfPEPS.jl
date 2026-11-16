@@ -141,6 +141,7 @@ end
         p_samples = sample_counts / N_samples
 
         # test if sampled distribution matches exact distribution
+        tol = 4 * sqrt((1 - sum(abs2, p_PEPS)) / N_samples)
         @test isapprox(p_samples, p_PEPS; atol=tol)
     end
 
