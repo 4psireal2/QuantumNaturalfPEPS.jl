@@ -168,15 +168,34 @@ function sample_ρr(
             p_trial[i] = get_prob(trial_state, occ_dict) # joint probability
         end
     end
-    
     p_final = p .* p_trial
+
 
     i = sample_p(p_final, normalize=true)
     if trial_sampling_cache isa ProjectedGaussianSchurCache
-        condition_projected_gaussian!(trial_sampling_cache, i - 1)
+        cache = trial_sampling_cache
+        # Diagnostics (valid for lookahead_depth = 0), before the cache advances.
+        p_peps = p ./ sum(p)                 # PEPS conditional (p is the raw ρ_r diagonal)
+        q_trial = p_trial ./ sum(p_trial)    # trial conditional among the allowed spins
+        # forced by the Sz constraint: all remaining sites must be up, or none can be
+        forced = !isnothing(cache.target_Nup) &&
+            (cache.target_Nup - cache.measured_up in (0, length(cache.remaining_sites)))
+        if q_trial[i] < 1e-3                 # Part 1: PEPS picked a spin the trial state disfavours
+            @debug "PEPS-trial disagreement" r c spin=i-1 p_peps q_trial p_trial_chosen=p_trial[i] overlap=sum(sqrt.(p_peps .* q_trial))
+        end
+        if forced                            # Part 2: did the Sz constraint force an unlikely spin?
+            # p_free[i] == p_trial[i]; the unconstrained call adds the excluded spin's weight
+            p_free = projected_conditional_probabilities(cache; apply_constraint=false)
+            q_free = p_free ./ sum(p_free)   # trial conditional without the Sz constraint
+            if q_free[i] < 1e-3
+                @debug "Sz-forced unlikely spin" r c spin=i-1 q_free_chosen=q_free[i] p_free p_peps
+            end
+        end
+        condition_projected_gaussian!(cache, i - 1)
     elseif trial_sampling_cache isa GaussianSchurSamplingCache
         condition_gaussian!(trial_sampling_cache, i - 1)
     end
+
     return i-1, p_final[i]
 end
 

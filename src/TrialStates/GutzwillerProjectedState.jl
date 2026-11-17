@@ -372,7 +372,7 @@ function ProjectedGaussianSchurCache(
 end
 
 """
-    projected_conditional_probabilities(cache; lookahead_depth=0)
+    projected_conditional_probabilities(cache; lookahead_depth=0, apply_constraint=true)
 
 Return the two parent-Slater proposal weights for the next physical spin.
 Depth 0 uses the original one-site marginal. Depths 1 and 2 additionally sum
@@ -381,8 +381,16 @@ discarding assignments that cannot reach `target_Nup`. This projects only the
 small lookahead window, not all remaining sites. The weights are not normalized;
 the sampler combines them with the PEPS weights and records the resulting
 normalized proposal in `logpc`. The final target amplitude is unchanged.
+
+With `apply_constraint=false` the `target_Nup` constraint is ignored, which
+gives the unconstrained weights (e.g. for diagnostics). Only the excluded
+entries differ; the allowed ones are identical.
 """
-function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache; lookahead_depth=0)
+function projected_conditional_probabilities(
+    cache::ProjectedGaussianSchurCache;
+    lookahead_depth=0,
+    apply_constraint::Bool=true,
+)
     _validate_lookahead_depth(lookahead_depth)
     isempty(cache.remaining_sites) && throw(ArgumentError("all sites have already been measured"))
     orbitals = _active_orbitals(cache)
@@ -405,7 +413,7 @@ function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache;
         ))
         probabilities[index] = clamp(probabilities[index], 0.0, 1.0)
     end
-    if !isnothing(cache.target_Nup) # tracks how many up spins have already been selected
+    if apply_constraint && !isnothing(cache.target_Nup) # tracks how many up spins have already been selected
         sites_after = length(cache.remaining_sites) - 1
         for spin in 0:1 # spin=0 => up, spin=1 => down
             up_after = cache.measured_up + (spin == 0)
@@ -415,7 +423,8 @@ function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache;
         end
     end
     if lookahead_depth > 0 && length(cache.remaining_sites) > 1
-        return _projected_window_probabilities(cache, lookahead_depth, probabilities)
+        return _projected_window_probabilities(cache, lookahead_depth, probabilities;
+                                               apply_constraint)
     end
     return probabilities
 end
@@ -427,7 +436,8 @@ function _validate_lookahead_depth(depth)
     return depth
 end
 
-function _projected_window_probabilities(cache, depth, one_site_probabilities)
+function _projected_window_probabilities(cache, depth, one_site_probabilities;
+                                         apply_constraint::Bool=true)
     window = min(depth + 1, length(cache.remaining_sites))
     modes = 2window
     # Gaussian occupation marginals only need this principal submatrix of
@@ -441,7 +451,7 @@ function _projected_window_probabilities(cache, depth, one_site_probabilities)
         spin = code & 1
         iszero(one_site_probabilities[spin + 1]) && continue
         up_after = cache.measured_up + window - count_ones(code)
-        if !isnothing(cache.target_Nup) &&
+        if apply_constraint && !isnothing(cache.target_Nup) &&
            (up_after > cache.target_Nup || up_after + sites_after < cache.target_Nup)
             continue
         end
