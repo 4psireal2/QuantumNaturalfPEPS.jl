@@ -184,12 +184,15 @@ function contract_recursiv!(h_envs, a, b; c=ones(eltype(a[1]), length(a)), d=one
     end
 end
 
-function _contract_strip_column(layers, column)
-    contracted = layers[1][column]
-    for layer in @view layers[2:end]
-        contracted = contracted * layer[column]
+# Absorbs the column's tensors into the running environment one at a time.
+# Contracting the whole column first and then attaching it would build an
+# intermediate with χ_top² χ_bottom² D^(2·rows) entries; absorbing tensor by
+# tensor keeps every intermediate at the size of one environment.
+function _absorb_strip_column(environment, layers, column)
+    for layer in layers
+        environment = environment * layer[column]
     end
-    return contracted
+    return environment
 end
 
 function _contract_strip_recursiv!(horizontal_envs, layers; right_to_left=true)
@@ -205,16 +208,18 @@ function _contract_strip_recursiv!(horizontal_envs, layers; right_to_left=true)
     )
 
     if right_to_left
-        horizontal_envs[end] = _contract_strip_column(layers, number_of_columns)
+        horizontal_envs[end] =
+            _absorb_strip_column(ITensor(one(eltype(layers[1][end]))), layers, number_of_columns)
         for column in number_of_columns-1:-1:2
             horizontal_envs[column-1] =
-                horizontal_envs[column] * _contract_strip_column(layers, column)
+                _absorb_strip_column(horizontal_envs[column], layers, column)
         end
     else
-        horizontal_envs[1] = _contract_strip_column(layers, 1)
+        horizontal_envs[1] =
+            _absorb_strip_column(ITensor(one(eltype(layers[1][1]))), layers, 1)
         for column in 2:number_of_columns-1
             horizontal_envs[column] =
-                horizontal_envs[column-1] * _contract_strip_column(layers, column)
+                _absorb_strip_column(horizontal_envs[column-1], layers, column)
         end
     end
     return horizontal_envs
